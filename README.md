@@ -181,6 +181,163 @@ terraform plan
 
 Only apply a reviewed plan in the intended AWS account and workspace. Do not create a duplicate EKS cluster when reusing existing infrastructure.
 
+## AWS Services and Tools Used
+
+| AWS service / tool | Role in Career AI |
+|---|---|
+| AWS CLI / STS | Authenticate, identify the AWS account and administer cloud resources. |
+| Amazon VPC | Network isolation, subnets, routing and NAT connectivity. |
+| Amazon EC2 | Compute capacity for EKS worker nodes and deployment administration. |
+| Amazon EKS | Managed Kubernetes control plane and application orchestration. |
+| Amazon ECR | Private Docker image repositories for frontend and backend. |
+| AWS Load Balancer Controller / ELBv2 | Provision and manage the Application Load Balancer from Kubernetes Ingress. |
+| Amazon Route 53 | DNS records directing the application domain to the ALB. |
+| AWS Certificate Manager (ACM) | TLS certificate for HTTPS at the ALB. |
+| AWS WAF v2 | Inspect public HTTP requests and mitigate common web attacks. |
+| AWS IAM / EKS Pod Identity | Grant backend pods scoped AWS API permissions without static access keys. |
+| AWS Secrets Manager | Store sensitive application configuration. |
+| Amazon S3 | Store interview audio, video and transcription artifacts. |
+| Amazon DynamoDB | Store interview sessions and evaluation results. |
+| Amazon Transcribe | Convert recorded answers into text. |
+| Amazon Bedrock | Generate interview questions and evaluate answers against a rubric. |
+| Amazon CloudWatch | WAF metrics and operational monitoring; additional logging requires configuration. |
+
+## AWS CLI Command Reference
+
+These commands document the deployment and troubleshooting workflow. Discovery and verification commands are included alongside commands used during deployment; not every example was executed in the original session. Run from Bash with authorized AWS credentials. SCM is interpreted here as **ACM (AWS Certificate Manager)**; Git source control commands are also included below.
+
+### 1. AWS account and region
+
+```bash
+export AWS_REGION=ap-south-1
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+export CLUSTER=career-ai-prod
+export NS=career-ai-prod
+aws --version
+aws sts get-caller-identity
+aws configure list
+```
+
+STS verifies the active identity. The registry URL is constructed dynamically so no account number needs to be committed to GitHub.
+
+### 2. Amazon ECR — image registry
+
+```bash
+aws ecr describe-repositories --region "$AWS_REGION"
+# First-time setup only: create repositories if they do not exist.
+for REPO in career-ai/frontend career-ai/backend; do
+  aws ecr create-repository --repository-name "$REPO" \
+    --image-tag-mutability IMMUTABLE --region "$AWS_REGION"
+done
+aws ecr get-login-password --region "$AWS_REGION" | \
+  docker login --username AWS --password-stdin "$REGISTRY"
+export VERSION=ai-interview-only-v2
+# Historical release tag: choose a new unique tag for a new build.
+docker build -f Dockerfile.backend -t "career-ai/backend:$VERSION" .
+docker tag "career-ai/backend:$VERSION" "$REGISTRY/career-ai/backend:$VERSION"
+docker push "$REGISTRY/career-ai/backend:$VERSION"
+docker build -f Dockerfile.frontend -t "career-ai/frontend:$VERSION" .
+docker tag "career-ai/frontend:$VERSION" "$REGISTRY/career-ai/frontend:$VERSION"
+docker push "$REGISTRY/career-ai/frontend:$VERSION"
+aws ecr describe-images --repository-name career-ai/frontend --region "$AWS_REGION"
+aws ecr describe-images --repository-name career-ai/backend --region "$AWS_REGION"
+```
+
+`build` creates the image, `tag` associates it with the private registry, and `push` uploads its layers. Immutable tags cannot be overwritten. During the project, an existing `ai-interview-only` tag caused a push failure; a new `ai-interview-only-v2` tag resolved that conflict.
+
+### 3. Amazon EKS — cluster and workload management
+
+```bash
+aws eks list-clusters --region "$AWS_REGION"
+aws eks describe-cluster --name "$CLUSTER" --region "$AWS_REGION" \
+  --query 'cluster.{Name:name,Status:status,Version:version}'
+aws eks list-nodegroups --cluster-name "$CLUSTER" --region "$AWS_REGION"
+aws eks update-kubeconfig --name "$CLUSTER" --region "$AWS_REGION"
+kubectl config current-context
+kubectl get nodes -o wide
+kubectl get pods,deploy,svc,ingress -n "$NS"
+kubectl -n "$NS" set image deployment/career-ai-backend \
+  backend="$REGISTRY/career-ai/backend:$VERSION"
+kubectl -n "$NS" rollout status deployment/career-ai-backend --timeout=5m
+kubectl -n "$NS" set image deployment/career-ai-frontend \
+  frontend="$REGISTRY/career-ai/frontend:$VERSION"
+kubectl -n "$NS" rollout status deployment/career-ai-frontend --timeout=5m
+kubectl -n "$NS" logs deployment/career-ai-backend --since=15m
+kubectl -n "$NS" get events --sort-by=.lastTimestamp
+```
+
+`update-kubeconfig` configures kubectl authentication and cluster access. `set image` changes the Deployment pod template and triggers a rolling update. Check the active context before making changes.
+
+### 4. ACM — HTTPS certificates
+
+```bash
+export DOMAIN=your-domain.example
+aws acm list-certificates --region "$AWS_REGION"
+# For a new domain only; reuse the existing validated certificate when available.
+aws acm request-certificate --domain-name "$DOMAIN" \
+  --validation-method DNS --region "$AWS_REGION"
+# Set CERT_ARN to the ARN returned by ACM or the existing certificate ARN.
+aws acm describe-certificate --certificate-arn "$CERT_ARN" \
+  --region "$AWS_REGION" --query 'Certificate.{Status:Status,Validation:DomainValidationOptions}'
+aws acm wait certificate-validated --certificate-arn "$CERT_ARN" --region "$AWS_REGION"
+```
+
+Create the DNS validation CNAME returned by ACM in the authoritative DNS zone before waiting. The certificate must be in the ALB's region. The existing Ingress uses `alb.ingress.kubernetes.io/certificate-arn` to reference the certificate; HTTPS is terminated at the ALB.
+
+### 5. AWS WAF v2 — inspection and troubleshooting
+
+```bash
+export WAF_NAME=career-ai-prod-waf
+aws wafv2 list-web-acls --scope REGIONAL --region "$AWS_REGION"
+export WAF_ID=$(aws wafv2 list-web-acls --scope REGIONAL --region "$AWS_REGION" \
+  --query "WebACLs[?Name=='$WAF_NAME'].Id | [0]" --output text)
+aws wafv2 get-web-acl --name "$WAF_NAME" --scope REGIONAL \
+  --id "$WAF_ID" --region "$AWS_REGION" --query 'WebACL.Rules'
+export WAF_ARN=$(aws wafv2 get-web-acl --name "$WAF_NAME" --scope REGIONAL \
+  --id "$WAF_ID" --region "$AWS_REGION" --query 'WebACL.ARN' --output text)
+aws wafv2 list-resources-for-web-acl --web-acl-arn "$WAF_ARN" \
+  --resource-type APPLICATION_LOAD_BALANCER --region "$AWS_REGION"
+# Inspect sampled requests for the historical emergency rule, if still present.
+aws wafv2 get-sampled-requests --web-acl-arn "$WAF_ARN" \
+  --rule-metric-name AllowAIInterviewMediaUpload --scope REGIONAL \
+  --time-window "StartTime=$(date -u -d '15 minutes ago' +%FT%TZ),EndTime=$(date -u +%FT%TZ)" \
+  --max-items 50 --region "$AWS_REGION"
+```
+
+During the project, a media-upload HTTP 403 was investigated using WAF. The emergency script `fix-waf-ai-interview-media.py` successfully added a priority-zero allow rule matching `/api/v1/ai-interview/media`. An initial `ParamValidationError` was resolved by omitting an empty `Description` from the update request. The rule was verified using `get-web-acl`.
+
+**Security warning:** That terminating allow rule bypasses subsequent WAF inspection for the matched path. It is historical troubleshooting information, not a recommended permanent configuration. Prefer targeted rule tuning or presigned S3 uploads. Manage the ACL association through the Ingress annotation `alb.ingress.kubernetes.io/wafv2-acl-arn` and reconcile manual changes with Terraform.
+
+### 6. Supporting AWS services — verification
+
+```bash
+aws elbv2 describe-load-balancers --region "$AWS_REGION"
+aws route53 list-hosted-zones
+aws eks list-pod-identity-associations --cluster-name "$CLUSTER" --region "$AWS_REGION"
+aws iam list-role-policies --role-name career-ai-prod-backend-role
+aws iam list-attached-role-policies --role-name career-ai-prod-backend-role
+aws secretsmanager list-secrets --region "$AWS_REGION" --query 'SecretList[].Name'
+aws s3 ls
+aws dynamodb describe-table --table-name career-ai-interviews --region "$AWS_REGION"
+aws transcribe list-transcription-jobs --region "$AWS_REGION" --max-results 10
+aws bedrock list-foundation-models --region "$AWS_REGION"
+```
+
+These commands inspect resource configuration without printing secret values. Transcribe job creation previously failed because the backend role lacked `transcribe:TagResource`; tagged jobs require that permission in addition to the relevant job operations. Grant only the necessary scoped permissions.
+
+### 7. SCM — Git source control
+
+```bash
+git status
+git branch -vv
+git log -5 --oneline
+git add README.md
+git commit -m "docs: update Career AI AWS deployment guide"
+git push origin HEAD
+```
+
+
 ## Docker and Amazon ECR Deployment
 
 Run from the repository root containing both Dockerfiles. Use Bash and a new immutable image tag for each release.
